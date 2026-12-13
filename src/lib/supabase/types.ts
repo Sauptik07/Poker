@@ -140,6 +140,51 @@ export type Database = {
           },
         ];
       };
+      payments: {
+        Row: {
+          id: string;
+          group_id: string;
+          from_player_id: string;
+          to_player_id: string;
+          amount: number;
+          note: string | null;
+          created_at: string;
+        };
+        Insert: {
+          id?: string;
+          group_id?: string;
+          from_player_id: string;
+          to_player_id: string;
+          amount: number;
+          note?: string | null;
+          created_at?: string;
+        };
+        Update: {
+          id?: string;
+          group_id?: string;
+          from_player_id?: string;
+          to_player_id?: string;
+          amount?: number;
+          note?: string | null;
+          created_at?: string;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "payments_from_player_id_fkey";
+            columns: ["from_player_id"];
+            isOneToOne: false;
+            referencedRelation: "players";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "payments_to_player_id_fkey";
+            columns: ["to_player_id"];
+            isOneToOne: false;
+            referencedRelation: "players";
+            referencedColumns: ["id"];
+          },
+        ];
+      };
     };
     Views: {
       [_ in never]: never;

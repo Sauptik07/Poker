@@ -28,4 +28,4 @@ A Poker Night Tracker web app.
 
 - After any component change, run `npm run build` to verify no type errors
 - After any Supabase migration, run `supabase db push` and check for errors
-- After modifying settlement logic, run the test suite: `npm test -- --grep "settlement"`
+- After modifying settlement logic, run the test suite: `npm test -- -t settlement` (vitest; plain `npm test` runs everything incl. stats)

@@ -1,498 +1,494 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useMemo, useState } from "react";
+import { useRouter } from "next/navigation";
+import { AnimatePresence, motion } from "framer-motion";
+import { ArrowRight, Check, ChevronDown, Crown, PartyPopper, Route, Sparkles, Undo2, Zap } from "lucide-react";
+import {
+  bankerSettlements,
+  computeBalances,
+  normalizeBalances,
+  optimizeSettlements,
+  pairwiseTransferCount,
+  toDollars,
+  type Transfer,
+} from "@/lib/settlements";
+import { fmtMoney, longDate } from "@/lib/stats";
+import { playerColor } from "@/lib/colors";
+import { createClient } from "@/lib/supabase/client";
+import type { PaymentRow } from "@/lib/data";
+import FlowGraph from "@/components/settle/FlowGraph";
+import Avatar from "@/components/ui/Avatar";
+import Money from "@/components/ui/Money";
+import PageHeader from "@/components/ui/PageHeader";
+import Segmented from "@/components/ui/Segmented";
+import AnimatedNumber from "@/components/ui/AnimatedNumber";
+import { Reveal } from "@/components/ui/Motion";
+import { celebrate } from "@/components/ui/confetti";
 
-interface SettlementRow {
+interface P {
   id: string;
-  session_id: string;
-  from_player_id: string;
-  to_player_id: string;
-  amount: number;
-  is_settled: boolean;
-  sessions: { date: string; note: string | null };
-  from_player: { name: string };
-  to_player: { name: string };
+  name: string;
+  color: number;
 }
 
-interface SessionGroup {
-  sessionId: string;
-  date: string;
-  note: string | null;
-  settlements: SettlementRow[];
-}
-
-interface NettedBalance {
-  fromId: string;
-  toId: string;
-  fromName: string;
-  toName: string;
-  amount: number;
-  canonicalKey: string;
-}
+type Mode = "optimal" | "banker";
 
 export default function SettleUpClient({
-  settlements: initialSettlements,
+  ledgerReady,
+  players,
+  entries,
+  initialPayments,
+  sessions,
 }: {
-  settlements: SettlementRow[];
+  ledgerReady: boolean;
+  players: P[];
+  entries: { player_id: string; net_dollars: number; session_id: string }[];
+  initialPayments: PaymentRow[];
+  sessions: { id: string; date: string; note: string | null; transfers: Transfer[] }[];
 }) {
-  const [settlements, setSettlements] = useState(initialSettlements);
-  const [expandedSessions, setExpandedSessions] = useState<Set<string>>(
-    new Set()
-  );
-  const [updatingIds, setUpdatingIds] = useState<Set<string>>(new Set());
-  const [settlingPairs, setSettlingPairs] = useState<Set<string>>(new Set());
+  const router = useRouter();
+  const [payments, setPayments] = useState<PaymentRow[]>(initialPayments);
+  const [mode, setMode] = useState<Mode>("optimal");
+  const [bankerId, setBankerId] = useState<string | null>(null);
+  const [busy, setBusy] = useState<Set<string>>(new Set());
+  const [settlingAll, setSettlingAll] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [showHistory, setShowHistory] = useState(false);
+  const [showSessions, setShowSessions] = useState(false);
+  const [justFinished, setJustFinished] = useState(false);
 
-  // --- Section A: Cumulative Unsettled Balances (with cross-session netting) ---
-  const playerNames = new Map<string, string>();
+  const byId = useMemo(() => new Map(players.map((p) => [p.id, p])), [players]);
 
-  for (const s of settlements) {
-    playerNames.set(s.from_player_id, s.from_player.name);
-    playerNames.set(s.to_player_id, s.to_player.name);
-  }
+  // ---- live sync ----
+  useEffect(() => {
+    if (!ledgerReady) return;
+    const supabase = createClient();
+    const refresh = async () => {
+      const res = await fetch("/api/payments", { cache: "no-store" });
+      if (res.ok) setPayments(await res.json());
+    };
+    const channel = supabase
+      .channel("payments-live")
+      .on("postgres_changes", { event: "*", schema: "public", table: "payments" }, refresh)
+      .subscribe();
+    return () => {
+      supabase.removeChannel(channel);
+    };
+  }, [ledgerReady]);
 
-  // Build directional totals per pair
-  const directionalTotals = new Map<string, number>();
-  for (const s of settlements) {
-    if (!s.is_settled) {
-      const key = `${s.from_player_id}:${s.to_player_id}`;
-      directionalTotals.set(key, (directionalTotals.get(key) ?? 0) + s.amount);
-    }
-  }
+  // ---- math ----
+  const balances = useMemo(() => normalizeBalances(computeBalances(entries, payments)), [entries, payments]);
 
-  // Net bidirectionally using canonical keys
-  const nettedMap = new Map<string, { fromId: string; toId: string; net: number }>();
-  for (const [key, amount] of Array.from(directionalTotals.entries())) {
-    const [fromId, toId] = key.split(":");
-    const lo = fromId < toId ? fromId : toId;
-    const hi = fromId < toId ? toId : fromId;
-    const canonicalKey = `${lo}:${hi}`;
-
-    if (!nettedMap.has(canonicalKey)) {
-      nettedMap.set(canonicalKey, { fromId: lo, toId: hi, net: 0 });
-    }
-
-    const entry = nettedMap.get(canonicalKey)!;
-    if (fromId === lo) {
-      entry.net += amount; // lo→hi is positive
-    } else {
-      entry.net -= amount; // hi→lo subtracts
-    }
-  }
-
-  const cumulativeBalances: NettedBalance[] = Array.from(nettedMap.entries())
-    .map(([canonicalKey, { fromId: lo, toId: hi, net }]) => {
-      const absNet = Math.round(Math.abs(net) * 100) / 100;
-      if (absNet < 0.01) return null;
-      // If net > 0, lo owes hi. If net < 0, hi owes lo.
-      const fromId = net > 0 ? lo : hi;
-      const toId = net > 0 ? hi : lo;
-      return {
-        fromId,
-        toId,
-        fromName: playerNames.get(fromId) ?? fromId,
-        toName: playerNames.get(toId) ?? toId,
-        amount: absNet,
-        canonicalKey,
-      };
-    })
-    .filter((b): b is NettedBalance => b !== null)
-    .sort((a, b) => b.amount - a.amount);
-
-  // --- Section B: Per-Session Breakdown ---
-  const sessionMap = new Map<string, SessionGroup>();
-  for (const s of settlements) {
-    if (!sessionMap.has(s.session_id)) {
-      sessionMap.set(s.session_id, {
-        sessionId: s.session_id,
-        date: s.sessions.date,
-        note: s.sessions.note,
-        settlements: [],
-      });
-    }
-    sessionMap.get(s.session_id)!.settlements.push(s);
-  }
-
-  const sessionGroups = Array.from(sessionMap.values()).sort(
-    (a, b) => new Date(b.date).getTime() - new Date(a.date).getTime()
-  );
-
-  function toggleSession(sessionId: string) {
-    setExpandedSessions((prev) => {
-      const next = new Set(prev);
-      if (next.has(sessionId)) {
-        next.delete(sessionId);
-      } else {
-        next.add(sessionId);
+  const defaultBanker = useMemo(() => {
+    let best: string | null = null;
+    let v = -Infinity;
+    balances.forEach((c, id) => {
+      if (c > v) {
+        v = c;
+        best = id;
       }
-      return next;
     });
-  }
+    return best as string | null;
+  }, [balances]);
 
-  async function batchSettle(player1Id: string, player2Id: string) {
-    const lo = player1Id < player2Id ? player1Id : player2Id;
-    const hi = player1Id < player2Id ? player2Id : player1Id;
-    const pairKey = `${lo}:${hi}`;
+  // Lock the banker when banker mode is chosen so it doesn't jump after each payment.
+  useEffect(() => {
+    if (mode === "banker" && !bankerId && defaultBanker) setBankerId(defaultBanker);
+  }, [mode, bankerId, defaultBanker]);
 
-    setSettlingPairs((prev) => {
-      const next = new Set(prev);
-      next.add(pairKey);
-      return next;
-    });
+  const plan: Transfer[] = useMemo(() => {
+    if (mode === "banker") return bankerSettlements(balances, bankerId ?? undefined).transfers;
+    return optimizeSettlements(balances);
+  }, [balances, mode, bankerId]);
 
-    // Snapshot affected settlement IDs for precise revert
-    const affectedIds = settlements
-      .filter(
-        (s) =>
-          !s.is_settled &&
-          ((s.from_player_id === player1Id && s.to_player_id === player2Id) ||
-            (s.from_player_id === player2Id && s.to_player_id === player1Id))
-      )
-      .map((s) => s.id);
+  const oldWay = useMemo(() => {
+    const bySession = new Map<string, { playerId: string; netDollars: number }[]>();
+    for (const e of entries) {
+      const l = bySession.get(e.session_id) ?? [];
+      l.push({ playerId: e.player_id, netDollars: e.net_dollars });
+      bySession.set(e.session_id, l);
+    }
+    return pairwiseTransferCount(Array.from(bySession.values()), payments);
+  }, [entries, payments]);
 
-    // Optimistic update
-    setSettlements((prev) =>
-      prev.map((s) =>
-        affectedIds.includes(s.id) ? { ...s, is_settled: true } : s
-      )
-    );
+  const totalOwed = plan.filter((t) => mode === "optimal" || t.to === bankerId).reduce((s, t) => s + t.amount, 0);
+  const allSettled = balances.size === 0;
 
+  const balanceList = useMemo(
+    () =>
+      players
+        .map((p) => ({ ...p, balance: toDollars(balances.get(p.id) ?? 0) }))
+        .filter((p) => entries.some((e) => e.player_id === p.id))
+        .sort((a, b) => b.balance - a.balance),
+    [players, balances, entries]
+  );
+  const flowNodes = balanceList.filter((p) => Math.abs(p.balance) >= 0.005 || p.id === bankerId);
+  const maxAbs = Math.max(1, ...balanceList.map((b) => Math.abs(b.balance)));
+
+  // ---- actions ----
+  const keyOf = (t: Transfer) => `${t.from}-${t.to}`;
+
+  async function markPaid(t: Transfer) {
+    const key = keyOf(t);
+    setBusy((s) => new Set(s).add(key));
+    setError(null);
+    const temp: PaymentRow = {
+      id: `temp-${key}-${Date.now()}`,
+      from_player_id: t.from,
+      to_player_id: t.to,
+      amount: t.amount,
+      note: null,
+      created_at: new Date().toISOString(),
+    };
+    setPayments((p) => [temp, ...p]);
     try {
-      const res = await fetch("/api/settlements/batch-settle", {
+      const res = await fetch("/api/payments", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ player1Id, player2Id }),
+        body: JSON.stringify({ from: t.from, to: t.to, amount: t.amount }),
       });
-
-      if (!res.ok) {
-        // Revert
-        setSettlements((prev) =>
-          prev.map((s) =>
-            affectedIds.includes(s.id) ? { ...s, is_settled: false } : s
-          )
-        );
-      }
-    } catch {
-      // Revert
-      setSettlements((prev) =>
-        prev.map((s) =>
-          affectedIds.includes(s.id) ? { ...s, is_settled: false } : s
-        )
-      );
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error);
+      setPayments((p) => p.map((x) => (x.id === temp.id ? data : x)));
+      if (plan.length === 1) finish();
+    } catch (e) {
+      setPayments((p) => p.filter((x) => x.id !== temp.id));
+      setError(e instanceof Error ? e.message : "Failed to record payment");
     } finally {
-      setSettlingPairs((prev) => {
-        const next = new Set(prev);
-        next.delete(pairKey);
-        return next;
+      setBusy((s) => {
+        const n = new Set(s);
+        n.delete(key);
+        return n;
       });
     }
   }
 
   async function settleAll() {
-    for (const b of cumulativeBalances) {
-      await batchSettle(b.fromId, b.toId);
-    }
-  }
-
-  async function markSettled(id: string) {
-    setUpdatingIds((prev) => {
-      const next = new Set(prev);
-      next.add(id);
-      return next;
-    });
-
-    setSettlements((prev) =>
-      prev.map((s) => (s.id === id ? { ...s, is_settled: true } : s))
-    );
-
+    setSettlingAll(true);
+    setError(null);
     try {
-      const res = await fetch(`/api/settlements/${id}`, {
-        method: "PATCH",
+      const res = await fetch("/api/payments/settle-all", {
+        method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ is_settled: true }),
+        body: JSON.stringify({ mode, bankerId }),
       });
-
-      if (!res.ok) {
-        setSettlements((prev) =>
-          prev.map((s) => (s.id === id ? { ...s, is_settled: false } : s))
-        );
-      }
-    } catch {
-      setSettlements((prev) =>
-        prev.map((s) => (s.id === id ? { ...s, is_settled: false } : s))
-      );
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error);
+      setPayments((p) => [...data.inserted, ...p]);
+      finish();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Failed to settle");
     } finally {
-      setUpdatingIds((prev) => {
-        const next = new Set(prev);
-        next.delete(id);
-        return next;
-      });
+      setSettlingAll(false);
     }
   }
 
-  async function markUnsettled(id: string) {
-    setUpdatingIds((prev) => {
-      const next = new Set(prev);
-      next.add(id);
-      return next;
-    });
-
-    setSettlements((prev) =>
-      prev.map((s) => (s.id === id ? { ...s, is_settled: false } : s))
-    );
-
-    try {
-      const res = await fetch(`/api/settlements/${id}`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ is_settled: false }),
-      });
-
-      if (!res.ok) {
-        setSettlements((prev) =>
-          prev.map((s) => (s.id === id ? { ...s, is_settled: true } : s))
-        );
-      }
-    } catch {
-      setSettlements((prev) =>
-        prev.map((s) => (s.id === id ? { ...s, is_settled: true } : s))
-      );
-    } finally {
-      setUpdatingIds((prev) => {
-        const next = new Set(prev);
-        next.delete(id);
-        return next;
-      });
+  async function undo(id: string) {
+    const prev = payments;
+    setPayments((p) => p.filter((x) => x.id !== id));
+    const res = await fetch(`/api/payments/${id}`, { method: "DELETE" });
+    if (!res.ok) {
+      setPayments(prev);
+      setError("Couldn't undo that payment");
+    } else {
+      setJustFinished(false);
     }
   }
 
-  // --- Section C: Cross-Payout Matrix ---
-  const matrixPlayerIds = new Set<string>();
-  const matrixData = new Map<string, number>();
-
-  for (const s of settlements) {
-    if (!s.is_settled) {
-      matrixPlayerIds.add(s.from_player_id);
-      matrixPlayerIds.add(s.to_player_id);
-      const key = `${s.from_player_id}:${s.to_player_id}`;
-      matrixData.set(key, (matrixData.get(key) ?? 0) + s.amount);
-    }
+  function finish() {
+    setJustFinished(true);
+    celebrate();
+    router.refresh();
   }
 
-  const matrixPlayers = Array.from(matrixPlayerIds).map((id) => ({
-    id,
-    name: playerNames.get(id) ?? id,
-  }));
-  matrixPlayers.sort((a, b) => a.name.localeCompare(b.name));
-
-  if (settlements.length === 0) {
+  if (!ledgerReady) {
     return (
-      <p className="text-gray-500">
-        No settlements yet. Create a session to see settlements.
-      </p>
+      <div>
+        <PageHeader eyebrow="Settle Up" title="One more step" />
+        <div className="glass p-6 text-sm text-white/70">
+          The new payments ledger isn&apos;t in the database yet. Run <code className="rounded bg-black/40 px-1.5 py-0.5 text-gold-300">supabase db push</code> to apply{" "}
+          <code className="text-gold-300">00002_payments_ledger.sql</code>, then reload.
+        </div>
+      </div>
     );
   }
-
-  const isSettlingAny = settlingPairs.size > 0;
 
   return (
-    <div className="space-y-8">
-      {/* Section A: Cumulative Unsettled Balances (Netted) */}
-      <section>
-        <div className="flex items-center justify-between mb-3">
-          <h2 className="text-lg font-semibold">Unsettled Balances</h2>
-          {cumulativeBalances.length > 0 && (
-            <button
-              onClick={settleAll}
-              disabled={isSettlingAny}
-              className="text-xs px-3 py-1.5 rounded-lg bg-green-600 text-white hover:bg-green-700 disabled:opacity-50 transition-colors font-medium"
-            >
-              {isSettlingAny ? "Settling..." : "Settle All"}
-            </button>
-          )}
-        </div>
-        {cumulativeBalances.length === 0 ? (
-          <p className="text-gray-500 text-sm">All settled up!</p>
+    <div className="space-y-6 md:space-y-8">
+      <PageHeader
+        eyebrow="Settle Up"
+        title={
+          allSettled ? (
+            <span className="text-gold-gradient">All square.</span>
+          ) : (
+            <>
+              <AnimatedNumber value={totalOwed} format="money" className="text-gold-gradient" /> to move
+            </>
+          )
+        }
+        subtitle={
+          allSettled
+            ? "Every debt from every session is paid. Go deal another hand."
+            : `Across every unpaid session, consolidated into the fewest possible payments.`
+        }
+      />
+
+      {error && <div className="rounded-xl border border-loss-400/30 bg-loss-500/10 p-3 text-sm text-loss-400">{error}</div>}
+
+      <AnimatePresence mode="wait">
+        {allSettled ? (
+          <motion.div
+            key="done"
+            initial={{ opacity: 0, scale: 0.9 }}
+            animate={{ opacity: 1, scale: 1 }}
+            className="glass-gold flex flex-col items-center gap-3 py-14 text-center"
+          >
+            <motion.div animate={{ rotate: [0, -10, 10, -6, 0], scale: [1, 1.15, 1] }} transition={{ duration: 1.2, repeat: justFinished ? 2 : 0 }}>
+              <PartyPopper size={56} className="text-gold-400" />
+            </motion.div>
+            <p className="text-2xl font-black">Nobody owes anybody.</p>
+            <p className="text-sm text-white/50">{payments.length} payments recorded all-time.</p>
+          </motion.div>
         ) : (
-          <div className="space-y-2">
-            {cumulativeBalances.map((b) => (
-              <div
-                key={b.canonicalKey}
-                className="flex items-center justify-between p-3 rounded-lg border border-gray-200 dark:border-gray-800"
-              >
-                <div className="text-sm">
-                  <span className="text-red-500 font-medium">{b.fromName}</span>
-                  {" owes "}
-                  <span className="text-green-600 font-medium">
-                    {b.toName}
-                  </span>
-                </div>
-                <div className="flex items-center gap-3">
-                  <span className="font-mono font-medium text-sm">
-                    ${b.amount.toFixed(2)}
-                  </span>
-                  <button
-                    onClick={() => batchSettle(b.fromId, b.toId)}
-                    disabled={settlingPairs.has(b.canonicalKey)}
-                    className="text-xs px-2 py-1 rounded bg-amber-100 dark:bg-amber-900 text-amber-700 dark:text-amber-300 hover:bg-amber-200 dark:hover:bg-amber-800 disabled:opacity-50 transition-colors"
+          <motion.div key="plan" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} className="grid gap-5 lg:grid-cols-[1.1fr_1fr]">
+            {/* Graph */}
+            <div className="glass p-4 sm:p-6">
+              <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
+                <Segmented
+                  id="settle-mode"
+                  value={mode}
+                  onChange={(m) => setMode(m)}
+                  options={[
+                    { value: "optimal", label: "⚡ Fewest payments" },
+                    { value: "banker", label: "🏦 Banker mode" },
+                  ]}
+                />
+                {mode === "banker" && (
+                  <select
+                    value={bankerId ?? ""}
+                    onChange={(e) => setBankerId(e.target.value)}
+                    className="input !w-auto !py-1.5 !text-xs"
                   >
-                    {settlingPairs.has(b.canonicalKey) ? "Settling..." : "Settle"}
-                  </button>
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
-      </section>
-
-      {/* Section B: Per-Session Breakdown */}
-      <section>
-        <h2 className="text-lg font-semibold mb-3">Per-Session Breakdown</h2>
-        <div className="space-y-2">
-          {sessionGroups.map((group) => {
-            const isExpanded = expandedSessions.has(group.sessionId);
-            const unsettledCount = group.settlements.filter(
-              (s) => !s.is_settled
-            ).length;
-
-            return (
-              <div
-                key={group.sessionId}
-                className="border border-gray-200 dark:border-gray-800 rounded-lg overflow-hidden"
-              >
-                <button
-                  onClick={() => toggleSession(group.sessionId)}
-                  className="w-full flex items-center justify-between p-3 hover:bg-gray-50 dark:hover:bg-gray-900 transition-colors text-left"
-                >
-                  <div className="text-sm">
-                    <span className="font-medium">{group.date}</span>
-                    {group.note && (
-                      <span className="text-gray-500 ml-2">{group.note}</span>
-                    )}
-                  </div>
-                  <div className="flex items-center gap-2">
-                    {unsettledCount > 0 && (
-                      <span className="text-xs px-2 py-0.5 rounded-full bg-amber-100 dark:bg-amber-900 text-amber-700 dark:text-amber-300">
-                        {unsettledCount} unsettled
-                      </span>
-                    )}
-                    {unsettledCount === 0 && (
-                      <span className="text-xs px-2 py-0.5 rounded-full bg-green-100 dark:bg-green-900 text-green-700 dark:text-green-300">
-                        all settled
-                      </span>
-                    )}
-                    <span className="text-gray-400 text-xs">
-                      {isExpanded ? "▲" : "▼"}
-                    </span>
-                  </div>
-                </button>
-                {isExpanded && (
-                  <div className="border-t border-gray-200 dark:border-gray-800 p-3 space-y-2">
-                    {group.settlements.map((s) => (
-                      <div
-                        key={s.id}
-                        className="flex items-center justify-between text-sm"
-                      >
-                        <div className="flex items-center gap-2">
-                          <span className="text-red-500">
-                            {s.from_player.name}
-                          </span>
-                          <span className="text-gray-400">→</span>
-                          <span className="text-green-600">
-                            {s.to_player.name}
-                          </span>
-                          <span className="font-mono">
-                            ${s.amount.toFixed(2)}
-                          </span>
-                        </div>
-                        <div>
-                          {s.is_settled ? (
-                            <button
-                              onClick={() => markUnsettled(s.id)}
-                              disabled={updatingIds.has(s.id)}
-                              className="text-xs px-2 py-1 rounded bg-green-100 dark:bg-green-900 text-green-700 dark:text-green-300 hover:bg-green-200 dark:hover:bg-green-800 disabled:opacity-50 transition-colors"
-                            >
-                              Settled
-                            </button>
-                          ) : (
-                            <button
-                              onClick={() => markSettled(s.id)}
-                              disabled={updatingIds.has(s.id)}
-                              className="text-xs px-2 py-1 rounded bg-amber-100 dark:bg-amber-900 text-amber-700 dark:text-amber-300 hover:bg-amber-200 dark:hover:bg-amber-800 disabled:opacity-50 transition-colors"
-                            >
-                              Mark Settled
-                            </button>
-                          )}
-                        </div>
-                      </div>
+                    {balanceList.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        Banker: {p.name}
+                      </option>
                     ))}
-                  </div>
+                  </select>
                 )}
               </div>
-            );
-          })}
-        </div>
-      </section>
+              <FlowGraph nodes={flowNodes} transfers={plan} centerId={mode === "banker" ? bankerId : null} />
+              <motion.div
+                initial={{ opacity: 0, y: 10 }}
+                animate={{ opacity: 1, y: 0 }}
+                transition={{ delay: 1.2 }}
+                className="mt-2 flex items-center justify-center gap-3 rounded-xl border border-gold-500/20 bg-gold-500/[0.06] p-3 text-sm"
+              >
+                <Zap size={16} className="shrink-0 text-gold-400" />
+                {mode === "optimal" ? (
+                  <span className="text-white/75">
+                    Settling night by night: <b className="text-loss-400 line-through decoration-2">{Math.max(oldWay, plan.length)}</b> payments{" "}
+                    <ArrowRight size={12} className="inline" /> now just <b className="text-gold-300">{plan.length}</b>
+                  </span>
+                ) : (
+                  <span className="text-white/75">
+                    Everyone deals with <b className="text-gold-300">{bankerId ? byId.get(bankerId)?.name : "the banker"}</b>: losers pay in, winners get paid out.
+                  </span>
+                )}
+              </motion.div>
+            </div>
 
-      {/* Section C: Cross-Payout Matrix */}
-      {matrixPlayers.length > 0 && (
-        <section>
-          <h2 className="text-lg font-semibold mb-3">
-            Cross-Payout Matrix (Unsettled)
-          </h2>
-          <div className="overflow-x-auto">
-            <table className="text-sm border-collapse">
-              <thead>
-                <tr>
-                  <th className="p-2 text-left border border-gray-200 dark:border-gray-800 bg-gray-50 dark:bg-gray-900">
-                    From ↓ / To →
-                  </th>
-                  {matrixPlayers.map((p) => (
-                    <th
-                      key={p.id}
-                      className="p-2 text-center border border-gray-200 dark:border-gray-800 bg-gray-50 dark:bg-gray-900"
+            {/* Payment cards */}
+            <div className="space-y-3">
+              <div className="flex items-center justify-between">
+                <p className="section-title flex items-center gap-1.5">
+                  <Route size={14} /> {plan.length} payment{plan.length === 1 ? "" : "s"}
+                </p>
+                <button onClick={settleAll} disabled={settlingAll || plan.length === 0} className="btn-gold !px-3.5 !py-2 text-xs">
+                  <Sparkles size={14} /> {settlingAll ? "Settling…" : "Mark all paid"}
+                </button>
+              </div>
+              <AnimatePresence initial={false}>
+                {plan.map((t, i) => {
+                  const from = byId.get(t.from);
+                  const to = byId.get(t.to);
+                  const key = keyOf(t);
+                  return (
+                    <motion.div
+                      key={key}
+                      layout
+                      initial={{ opacity: 0, x: 40, scale: 0.95 }}
+                      animate={{ opacity: 1, x: 0, scale: 1, transition: { delay: i * 0.06, type: "spring", stiffness: 260, damping: 24 } }}
+                      exit={{ opacity: 0, x: -80, scale: 0.9, transition: { duration: 0.35 } }}
+                      className="glass flex items-center gap-3 p-3.5 sm:p-4"
                     >
-                      {p.name}
-                    </th>
-                  ))}
-                </tr>
-              </thead>
-              <tbody>
-                {matrixPlayers.map((fromP) => (
-                  <tr key={fromP.id}>
-                    <td className="p-2 font-medium border border-gray-200 dark:border-gray-800 bg-gray-50 dark:bg-gray-900">
-                      {fromP.name}
-                    </td>
-                    {matrixPlayers.map((toP) => {
-                      const key = `${fromP.id}:${toP.id}`;
-                      const val = matrixData.get(key);
-                      const amount =
-                        val !== undefined
-                          ? Math.round(val * 100) / 100
-                          : 0;
-                      const isSelf = fromP.id === toP.id;
-
-                      return (
-                        <td
-                          key={toP.id}
-                          className={`p-2 text-center font-mono border border-gray-200 dark:border-gray-800 ${
-                            isSelf
-                              ? "bg-gray-100 dark:bg-gray-900"
-                              : amount > 0
-                                ? "text-red-500"
-                                : ""
-                          }`}
+                      <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                        <Avatar name={from?.name ?? "?"} color={from?.color} size={38} />
+                        <div className="min-w-0">
+                          <p className="truncate text-sm font-bold">
+                            {from?.name} <span className="font-normal text-white/40">pays</span> {to?.name}
+                          </p>
+                          <div className="flex items-center gap-1.5 text-[11px] text-white/40">
+                            {t.to === bankerId && mode === "banker" && <Crown size={11} className="text-gold-400" />}
+                            <span className="num text-lg font-black text-gold-200">${t.amount.toFixed(2)}</span>
+                          </div>
+                        </div>
+                        <motion.div
+                          className="hidden text-gold-400 sm:block"
+                          animate={{ x: [0, 5, 0] }}
+                          transition={{ duration: 1.4, repeat: Infinity }}
                         >
-                          {isSelf ? "—" : amount > 0 ? `$${amount.toFixed(2)}` : ""}
-                        </td>
-                      );
-                    })}
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+                          <ArrowRight size={18} />
+                        </motion.div>
+                        <Avatar name={to?.name ?? "?"} color={to?.color} size={38} className="hidden sm:flex" />
+                      </div>
+                      <motion.button
+                        whileTap={{ scale: 0.9 }}
+                        onClick={() => markPaid(t)}
+                        disabled={busy.has(key) || settlingAll}
+                        className="flex shrink-0 items-center gap-1.5 rounded-xl border border-win-400/40 bg-win-500/10 px-3 py-2 text-xs font-bold text-win-400 transition hover:bg-win-500/20 disabled:opacity-40"
+                      >
+                        <Check size={14} strokeWidth={3} /> Paid
+                      </motion.button>
+                    </motion.div>
+                  );
+                })}
+              </AnimatePresence>
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Balances */}
+      {balanceList.length > 0 && (
+        <Reveal>
+          <div className="glass p-4 sm:p-6">
+            <p className="section-title mb-4">Outstanding Balances</p>
+            <div className="space-y-2.5">
+              {balanceList.map((p, i) => {
+                const pctW = (Math.abs(p.balance) / maxAbs) * 50;
+                return (
+                  <motion.div key={p.id} layout className="flex items-center gap-3 text-sm">
+                    <span className="flex w-24 shrink-0 items-center gap-2 truncate sm:w-32">
+                      <span className="h-2 w-2 shrink-0 rounded-full" style={{ background: playerColor(p.color) }} />
+                      <span className="truncate">{p.name}</span>
+                    </span>
+                    <div className="relative h-3 flex-1 rounded-full bg-white/[0.04]">
+                      <div className="absolute left-1/2 top-[-3px] h-[18px] w-px bg-white/20" />
+                      <motion.div
+                        initial={{ width: 0 }}
+                        animate={{ width: `${pctW}%` }}
+                        transition={{ duration: 0.8, delay: i * 0.05, ease: [0.22, 1, 0.36, 1] }}
+                        className={`absolute top-0 h-full ${p.balance >= 0 ? "left-1/2 rounded-r-full bg-gradient-to-r from-win-500/60 to-win-400" : "right-1/2 rounded-l-full bg-gradient-to-l from-loss-500/60 to-loss-400"}`}
+                      />
+                    </div>
+                    <Money value={p.balance} className="w-20 text-right text-xs sm:w-24 sm:text-sm" />
+                  </motion.div>
+                );
+              })}
+            </div>
+            <p className="mt-4 text-[11px] text-white/35">
+              Green is owed money, red owes. Balance = every session&apos;s result minus what&apos;s already been paid.
+            </p>
           </div>
-        </section>
+        </Reveal>
       )}
+
+      {/* Payment history */}
+      <Collapsible title={`Payment history (${payments.length})`} open={showHistory} onToggle={() => setShowHistory((v) => !v)}>
+        {payments.length === 0 ? (
+          <p className="text-sm text-white/40">No payments yet.</p>
+        ) : (
+          <div className="divide-y divide-white/5">
+            <AnimatePresence initial={false}>
+              {payments.slice(0, 60).map((p) => (
+                <motion.div key={p.id} layout exit={{ opacity: 0, height: 0 }} className="flex items-center justify-between gap-3 py-2.5 text-sm">
+                  <div className="min-w-0">
+                    <p className="truncate">
+                      <b>{byId.get(p.from_player_id)?.name ?? "?"}</b> <span className="text-white/40">→</span>{" "}
+                      <b>{byId.get(p.to_player_id)?.name ?? "?"}</b>
+                    </p>
+                    <p className="text-[11px] text-white/35">
+                      {new Date(p.created_at).toLocaleString("en-US", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}
+                      {p.note ? ` · ${p.note}` : ""}
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <span className="num font-semibold text-gold-200">${p.amount.toFixed(2)}</span>
+                    {!p.id.startsWith("temp-") && (
+                      <button onClick={() => undo(p.id)} className="rounded-lg p-1.5 text-white/40 hover:bg-white/5 hover:text-white" title="Undo">
+                        <Undo2 size={14} />
+                      </button>
+                    )}
+                  </div>
+                </motion.div>
+              ))}
+            </AnimatePresence>
+          </div>
+        )}
+      </Collapsible>
+
+      {/* Per-session reference */}
+      <Collapsible title="Night-by-night breakdown (reference)" open={showSessions} onToggle={() => setShowSessions((v) => !v)}>
+        <p className="mb-3 text-xs text-white/40">What each night would have looked like if it was settled on its own. You don&apos;t need to pay these. The plan above already covers them.</p>
+        <div className="space-y-3">
+          {sessions.map((s) => (
+            <div key={s.id} className="rounded-xl border border-white/5 bg-black/20 p-3">
+              <p className="mb-1.5 text-xs font-semibold text-white/70">
+                {longDate(s.date)} {s.note && <span className="text-white/35">· {s.note}</span>}
+              </p>
+              {s.transfers.length === 0 ? (
+                <p className="text-xs text-white/35">Everyone broke even.</p>
+              ) : (
+                s.transfers.map((t) => (
+                  <p key={`${t.from}-${t.to}`} className="flex justify-between text-xs text-white/60">
+                    <span>
+                      {byId.get(t.from)?.name} → {byId.get(t.to)?.name}
+                    </span>
+                    <span className="num">{fmtMoney(t.amount, false)}</span>
+                  </p>
+                ))
+              )}
+            </div>
+          ))}
+        </div>
+      </Collapsible>
+    </div>
+  );
+}
+
+function Collapsible({
+  title,
+  open,
+  onToggle,
+  children,
+}: {
+  title: string;
+  open: boolean;
+  onToggle: () => void;
+  children: React.ReactNode;
+}) {
+  return (
+    <div className="glass overflow-hidden">
+      <button onClick={onToggle} className="flex w-full items-center justify-between p-4 text-left text-sm font-semibold sm:px-6">
+        {title}
+        <motion.span animate={{ rotate: open ? 180 : 0 }}>
+          <ChevronDown size={18} className="text-white/50" />
+        </motion.span>
+      </button>
+      <AnimatePresence initial={false}>
+        {open && (
+          <motion.div
+            initial={{ height: 0, opacity: 0 }}
+            animate={{ height: "auto", opacity: 1 }}
+            exit={{ height: 0, opacity: 0 }}
+            transition={{ duration: 0.35, ease: [0.22, 1, 0.36, 1] }}
+          >
+            <div className="px-4 pb-4 sm:px-6">{children}</div>
+          </motion.div>
+        )}
+      </AnimatePresence>
     </div>
   );
 }
