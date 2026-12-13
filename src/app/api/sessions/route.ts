@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createClient } from "@/lib/supabase/server";
-import { calculateSettlements } from "@/lib/settlements";
+import { CHIP_TO_DOLLAR } from "@/lib/constants";
 
 interface EntryPayload {
   playerId: string | null;
@@ -25,6 +25,23 @@ export async function POST(request: NextRequest) {
     if (!entries || entries.length === 0) {
       return NextResponse.json(
         { error: "At least one player entry is required" },
+        { status: 400 }
+      );
+    }
+
+    // Never trust client maths: recompute nets from chips and check the table balances.
+    for (const e of entries) {
+      e.buyInChips = Math.max(0, Math.round(Number(e.buyInChips) || 0));
+      e.addonChips = Math.max(0, Math.round(Number(e.addonChips) || 0));
+      e.finalChips = Math.max(0, Math.round(Number(e.finalChips) || 0));
+      e.netDollars =
+        Math.round((e.finalChips - e.buyInChips - e.addonChips) * CHIP_TO_DOLLAR * 100) / 100;
+    }
+    const chipsIn = entries.reduce((s, e) => s + e.buyInChips + e.addonChips, 0);
+    const chipsOut = entries.reduce((s, e) => s + e.finalChips, 0);
+    if (chipsIn !== chipsOut) {
+      return NextResponse.json(
+        { error: `Chips don't balance: ${chipsOut} counted vs ${chipsIn} bought in` },
         { status: 400 }
       );
     }
@@ -81,40 +98,15 @@ export async function POST(request: NextRequest) {
       .insert(sessionEntries);
 
     if (entriesError) {
+      await supabase.from("sessions").delete().eq("id", session.id);
       return NextResponse.json(
         { error: `Failed to insert entries: ${entriesError.message}` },
         { status: 500 }
       );
     }
 
-    // Calculate and insert settlements
-    const playerNets = entries.map((entry) => ({
-      playerId: playerIdMap.get(entry.playerName)!,
-      netDollars: entry.netDollars,
-    }));
-
-    const settlements = calculateSettlements(playerNets);
-
-    if (settlements.length > 0) {
-      const settlementRows = settlements.map((s) => ({
-        session_id: session.id,
-        from_player_id: s.from,
-        to_player_id: s.to,
-        amount: s.amount,
-        is_settled: false,
-      }));
-
-      const { error: settlementsError } = await supabase
-        .from("settlements")
-        .insert(settlementRows);
-
-      if (settlementsError) {
-        return NextResponse.json(
-          { error: `Failed to insert settlements: ${settlementsError.message}` },
-          { status: 500 }
-        );
-      }
-    }
+    // Settlements are no longer stored per session: balances are derived from
+    // session_entries + payments and settled via /settle (see lib/settlements.ts).
 
     return NextResponse.json({ session_id: session.id });
   } catch {

@@ -2,204 +2,140 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { useEffect, useState } from "react";
+import { motion } from "framer-motion";
+import { BarChart3, Home, Plus, Trophy, Users, Wallet, History } from "lucide-react";
+import PokerChip from "@/components/ui/PokerChip";
 
-const links = [
-  { href: "/sessions/new", label: "New Session" },
-  { href: "/history", label: "History" },
-  { href: "/players", label: "Players" },
-  { href: "/leaderboard", label: "Leaderboard" },
-  { href: "/settle", label: "Settle Up" },
+const desktopLinks = [
+  { href: "/", label: "Home", icon: Home },
+  { href: "/leaderboard", label: "Leaderboard", icon: Trophy },
+  { href: "/stats", label: "Stats", icon: BarChart3 },
+  { href: "/history", label: "History", icon: History },
+  { href: "/players", label: "Players", icon: Users },
+  { href: "/settle", label: "Settle Up", icon: Wallet },
 ];
+
+const mobileLeft = [
+  { href: "/", label: "Home", icon: Home },
+  { href: "/stats", label: "Stats", icon: BarChart3 },
+];
+const mobileRight = [
+  { href: "/settle", label: "Settle", icon: Wallet },
+  { href: "/leaderboard", label: "Ranks", icon: Trophy },
+];
+
+function isActive(pathname: string, href: string) {
+  if (href === "/") return pathname === "/";
+  return pathname === href || pathname.startsWith(href + "/");
+}
 
 export default function NavBar() {
   const pathname = usePathname();
-  const [menuOpen, setMenuOpen] = useState(false);
-  const [dark, setDark] = useState(false);
-
-  useEffect(() => {
-    setDark(document.documentElement.classList.contains("dark"));
-  }, []);
-
-  // Close mobile menu on route change
-  useEffect(() => {
-    setMenuOpen(false);
-  }, [pathname]);
-
-  function toggleTheme() {
-    const next = !dark;
-    setDark(next);
-    document.documentElement.classList.toggle("dark", next);
-    localStorage.setItem("theme", next ? "dark" : "light");
-  }
 
   return (
-    <nav className="border-b border-gray-200 dark:border-gray-800 bg-white dark:bg-gray-950">
-      <div className="max-w-5xl mx-auto px-4 py-3 flex items-center justify-between">
-        <Link href="/" className="font-bold text-lg">
-          Poker Night Tracker
-        </Link>
+    <>
+      {/* Top bar */}
+      <header className="sticky top-0 z-40 border-b border-white/[0.06] bg-ink-950/70 backdrop-blur-xl">
+        <div className="mx-auto flex h-14 max-w-6xl items-center justify-between px-4 sm:px-6 md:h-16">
+          <Link href="/" className="group flex items-center gap-2.5">
+            <motion.div whileHover={{ rotate: 180 }} transition={{ type: "spring", stiffness: 200, damping: 12 }}>
+              <PokerChip size={30} color="#d4af37" />
+            </motion.div>
+            <span className="text-lg font-black tracking-tight">
+              <span className="text-gold-gradient">POKER</span>
+              <span className="text-white/90"> NIGHT</span>
+            </span>
+          </Link>
 
-        {/* Desktop links */}
-        <div className="hidden sm:flex items-center gap-4 text-sm">
-          {links.map((l) => (
-            <Link
-              key={l.href}
-              href={l.href}
-              className={`hover:underline ${
-                pathname === l.href ? "font-semibold underline" : ""
-              }`}
-            >
-              {l.label}
+          <nav className="hidden items-center gap-1 md:flex">
+            {desktopLinks.map((l) => {
+              const active = isActive(pathname, l.href);
+              return (
+                <Link
+                  key={l.href}
+                  href={l.href}
+                  className={`relative rounded-full px-3.5 py-2 text-sm font-medium transition-colors ${
+                    active ? "text-ink-950" : "text-white/60 hover:text-white"
+                  }`}
+                >
+                  {active && (
+                    <motion.span
+                      layoutId="nav-pill"
+                      className="absolute inset-0 rounded-full bg-gradient-to-b from-gold-300 to-gold-500 shadow-glow"
+                      transition={{ type: "spring", stiffness: 380, damping: 30 }}
+                    />
+                  )}
+                  <span className="relative z-10 flex items-center gap-1.5">
+                    <l.icon size={15} strokeWidth={2.4} />
+                    {l.label}
+                  </span>
+                </Link>
+              );
+            })}
+            <Link href="/sessions/new" className="btn-gold ml-2 !px-4 !py-2 text-sm">
+              <Plus size={16} strokeWidth={3} /> New Session
             </Link>
+          </nav>
+
+          <Link
+            href="/players"
+            className={`rounded-full p-2 md:hidden ${isActive(pathname, "/players") ? "text-gold-400" : "text-white/60"}`}
+            aria-label="Players"
+          >
+            <Users size={20} />
+          </Link>
+        </div>
+      </header>
+
+      {/* Mobile bottom tab bar */}
+      <nav className="pb-safe fixed inset-x-0 bottom-0 z-50 border-t border-white/[0.07] bg-ink-950/85 backdrop-blur-2xl md:hidden">
+        <div className="mx-auto grid max-w-md grid-cols-5 items-end px-2 pt-1.5">
+          {mobileLeft.map((l) => (
+            <TabLink key={l.href} {...l} active={isActive(pathname, l.href)} />
           ))}
-          <button
-            onClick={toggleTheme}
-            className="ml-2 p-1.5 rounded-md hover:bg-gray-100 dark:hover:bg-gray-800 transition-colors"
-            aria-label="Toggle theme"
-          >
-            {dark ? (
-              <svg
-                xmlns="http://www.w3.org/2000/svg"
-                width="18"
-                height="18"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="2"
-                strokeLinecap="round"
-                strokeLinejoin="round"
+          <div className="flex justify-center">
+            <Link href="/sessions/new" aria-label="New session" className="-mt-7">
+              <motion.div
+                whileTap={{ scale: 0.88, rotate: 90 }}
+                className="flex h-16 w-16 animate-glow-pulse items-center justify-center rounded-full border-4 border-ink-950 bg-gradient-to-b from-gold-300 via-gold-500 to-gold-600 text-ink-950"
               >
-                <circle cx="12" cy="12" r="5" />
-                <line x1="12" y1="1" x2="12" y2="3" />
-                <line x1="12" y1="21" x2="12" y2="23" />
-                <line x1="4.22" y1="4.22" x2="5.64" y2="5.64" />
-                <line x1="18.36" y1="18.36" x2="19.78" y2="19.78" />
-                <line x1="1" y1="12" x2="3" y2="12" />
-                <line x1="21" y1="12" x2="23" y2="12" />
-                <line x1="4.22" y1="19.78" x2="5.64" y2="18.36" />
-                <line x1="18.36" y1="5.64" x2="19.78" y2="4.22" />
-              </svg>
-            ) : (
-              <svg
-                xmlns="http://www.w3.org/2000/svg"
-                width="18"
-                height="18"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="2"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              >
-                <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
-              </svg>
-            )}
-          </button>
-        </div>
-
-        {/* Mobile buttons */}
-        <div className="flex sm:hidden items-center gap-2">
-          <button
-            onClick={toggleTheme}
-            className="p-1.5 rounded-md hover:bg-gray-100 dark:hover:bg-gray-800 transition-colors"
-            aria-label="Toggle theme"
-          >
-            {dark ? (
-              <svg
-                xmlns="http://www.w3.org/2000/svg"
-                width="18"
-                height="18"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="2"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              >
-                <circle cx="12" cy="12" r="5" />
-                <line x1="12" y1="1" x2="12" y2="3" />
-                <line x1="12" y1="21" x2="12" y2="23" />
-                <line x1="4.22" y1="4.22" x2="5.64" y2="5.64" />
-                <line x1="18.36" y1="18.36" x2="19.78" y2="19.78" />
-                <line x1="1" y1="12" x2="3" y2="12" />
-                <line x1="21" y1="12" x2="23" y2="12" />
-                <line x1="4.22" y1="19.78" x2="5.64" y2="18.36" />
-                <line x1="18.36" y1="5.64" x2="19.78" y2="4.22" />
-              </svg>
-            ) : (
-              <svg
-                xmlns="http://www.w3.org/2000/svg"
-                width="18"
-                height="18"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="2"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              >
-                <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
-              </svg>
-            )}
-          </button>
-          <button
-            onClick={() => setMenuOpen(!menuOpen)}
-            className="p-1.5 rounded-md hover:bg-gray-100 dark:hover:bg-gray-800 transition-colors"
-            aria-label="Toggle menu"
-          >
-            {menuOpen ? (
-              <svg
-                xmlns="http://www.w3.org/2000/svg"
-                width="20"
-                height="20"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="2"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              >
-                <line x1="18" y1="6" x2="6" y2="18" />
-                <line x1="6" y1="6" x2="18" y2="18" />
-              </svg>
-            ) : (
-              <svg
-                xmlns="http://www.w3.org/2000/svg"
-                width="20"
-                height="20"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="2"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              >
-                <line x1="3" y1="12" x2="21" y2="12" />
-                <line x1="3" y1="6" x2="21" y2="6" />
-                <line x1="3" y1="18" x2="21" y2="18" />
-              </svg>
-            )}
-          </button>
-        </div>
-      </div>
-
-      {/* Mobile dropdown */}
-      {menuOpen && (
-        <div className="sm:hidden border-t border-gray-200 dark:border-gray-800 bg-white dark:bg-gray-950 px-4 py-2">
-          {links.map((l) => (
-            <Link
-              key={l.href}
-              href={l.href}
-              className={`block py-2 text-sm hover:underline ${
-                pathname === l.href ? "font-semibold" : ""
-              }`}
-            >
-              {l.label}
+                <Plus size={28} strokeWidth={3} />
+              </motion.div>
             </Link>
+          </div>
+          {mobileRight.map((l) => (
+            <TabLink key={l.href} {...l} active={isActive(pathname, l.href)} />
           ))}
         </div>
+      </nav>
+    </>
+  );
+}
+
+function TabLink({
+  href,
+  label,
+  icon: Icon,
+  active,
+}: {
+  href: string;
+  label: string;
+  icon: typeof Home;
+  active: boolean;
+}) {
+  return (
+    <Link href={href} className="relative flex flex-col items-center gap-0.5 py-1.5">
+      {active && (
+        <motion.span
+          layoutId="tab-dot"
+          className="absolute -top-1.5 h-1 w-8 rounded-full bg-gold-400 shadow-glow"
+          transition={{ type: "spring", stiffness: 400, damping: 30 }}
+        />
       )}
-    </nav>
+      <motion.span whileTap={{ scale: 0.85 }} className={active ? "text-gold-400" : "text-white/45"}>
+        <Icon size={22} strokeWidth={active ? 2.5 : 2} />
+      </motion.span>
+      <span className={`text-[10px] font-semibold ${active ? "text-gold-300" : "text-white/40"}`}>{label}</span>
+    </Link>
   );
 }
